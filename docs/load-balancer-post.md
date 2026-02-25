@@ -157,4 +157,69 @@ This way, the first attempt follows round-robin distribution, and retries go thr
 
 ---
 
-*Next: Adding timeouts for slow backends, then health checks to stop sending traffic to known-dead backends.*
+## Step 4: Timeout
+
+### The Problem
+
+ECONNREFUSED is the easy case — the backend is dead, the error is instant, retry kicks in immediately. But what about a backend that **accepts the connection and never responds**?
+
+Without a timeout, the load balancer hangs forever. The client waits. The proxy waits. Nobody times out. This is worse than a crash — it's a silent failure.
+
+### Two Types of Backend Failure
+
+| Failure type | Symptom | Detection speed |
+|---|---|---|
+| Backend down | ECONNREFUSED | Instant (ms) |
+| Backend slow/stuck | Connection open, no response | Never (without timeout) |
+
+The retry logic from Step 3 handles the first case. The timeout handles the second.
+
+### The Implementation
+
+```
+timeout = setTimeout(() => {
+    proxyReq.destroy()    // kills the connection
+}, 2000)                  // 2 seconds max
+
+// On success: cancel the timer
+backendRes callback → clearTimeout(timeout)
+
+// On error (including destroy): cancel and retry
+proxyReq.on('error') → clearTimeout(timeout) + retry
+```
+
+The key insight: `proxyReq.destroy()` triggers the `error` event. So the timeout doesn't need its own retry logic — it just kills the connection, and the existing error handler does the rest. One retry path, not two.
+
+### The Double-Retry Trap
+
+My first attempt called `_tryNextBackend()` both in the `setTimeout` and in the `error` handler. But `destroy()` triggers `error`, so the retry ran **twice** — skipping a backend. The fix: only `destroy()` in the timeout, let the error handler be the single retry entry point.
+
+### The Class State Trap (Again)
+
+Same mistake as the `Set<Backend>`: I initially stored the timer as a class property (`this._timeout`). But with concurrent requests, one request's timer would overwrite another's. The fix: `let timeout` as a local variable in the function. Each request gets its own timer.
+
+### Real Test Results
+
+Setup: 3001 = slow backend (5s delay), 3002 + 3003 = normal, timeout = 2s
+
+```
+Request 1 → hits 3002 (normal)    → 0.1s  ✓
+Request 2 → hits 3003 (normal)    → 0.1s  ✓
+Request 3 → hits 3001 (slow)      → 2.0s timeout → retry → 3002 → 0.1s
+            Total: ~2.1s  ✓ (would have been 5s+ without timeout)
+```
+
+The client never waits more than timeout + one normal response. The slow backend gets cut off, the next one picks up.
+
+### Architecture Decision Log
+
+| Decision | Why |
+|---|---|
+| Timeout = 2000ms | Short enough to fail fast, long enough for legitimate slow responses |
+| `destroy()` triggers error handler | Single retry path — no duplicate logic |
+| Timer as local variable, not class property | Avoid shared state between concurrent requests |
+| `clearTimeout` in both success and error paths | No orphaned timers leaking memory |
+
+---
+
+*Next: Health checks — stop sending traffic to backends we already know are broken.*

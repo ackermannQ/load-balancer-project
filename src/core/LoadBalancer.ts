@@ -4,9 +4,11 @@ import { Backend, LoadBalancerConfig } from './types';
 export class LoadBalancer {
   private _backends: Backend[];
   private _currentBackendIndex: number;
+  private _requestTimeout: number;
 
   constructor(_config: LoadBalancerConfig) {
     this._backends = _config.backends;
+    this._requestTimeout = _config.requestTimeout || 2000;
     this._currentBackendIndex = 0;
 
     http
@@ -28,12 +30,14 @@ export class LoadBalancer {
     res: http.ServerResponse
   ): void {
     const backend = backendsToTry.shift();
+
     if (!backend) {
       res.writeHead(502, { 'Content-Type': 'text/plain' });
       res.end('No backends available');
       return;
     }
 
+    let timeout: NodeJS.Timeout;
     const proxyReq = http.request(
       {
         host: backend.host,
@@ -45,11 +49,17 @@ export class LoadBalancer {
       (backendRes) => {
         res.writeHead(backendRes.statusCode!, backendRes.headers);
         backendRes.pipe(res);
+        clearTimeout(timeout);
       }
     );
 
+    timeout = setTimeout(() => {
+      proxyReq.destroy();
+    }, this._requestTimeout);
+
     proxyReq.on('error', (err) => {
       console.error('Error proxying request to backend:', err);
+      clearTimeout(timeout);
       this._tryNextBackend(backendsToTry, req, res);
     });
 
