@@ -222,4 +222,78 @@ The client never waits more than timeout + one normal response. The slow backend
 
 ---
 
-*Next: Health checks — stop sending traffic to backends we already know are broken.*
+## Step 5: Health Checks
+
+### The Problem
+
+Retry works — but it's reactive. Every time a backend is down, the first request that hits it pays the cost: a timeout (2s) or a connection error before retrying. With 3 backends and 1 down, a third of all requests eat a 2-second penalty before getting a real response.
+
+The fix: stop routing traffic to backends we already know are broken.
+
+### Two Mechanisms, Two Purposes
+
+Health checking isn't one thing — it's two, and they solve different problems.
+
+| Type | When it runs | What it does |
+|---|---|---|
+| **Passive** | During the request flow | Marks a backend unhealthy immediately on failure |
+| **Active** | Background timer (`setInterval`) | Probes backends with `GET /health` to detect recovery |
+
+The passive check is the fast path: a backend times out or returns ECONNREFUSED → mark it `unhealthy` right there in the error handler. No delay, no interval to wait for. The next request skips it immediately.
+
+The active check is the recovery path: a `HealthChecker` class sends `GET /health` to every backend on an interval (5s). If a backend responds 200, it's marked `healthy` again and re-enters the rotation.
+
+**Critical rule: the active health check is the only way back.** A backend marked unhealthy by the passive check stays unhealthy until the active checker confirms it's back. No automatic forgiveness, no retry counter — you have to prove you're alive.
+
+### The `getNextBackend` Filter
+
+The request handler builds a rotated backend list (for round-robin), then filters:
+
+```
+backendsToTry = [...backends.slice(idx), ...backends.slice(0, idx)]
+                .filter(b => b.healthy)
+```
+
+If the filtered list is empty → `503 Service Unavailable`. Not `502`. The distinction matters:
+- **502 Bad Gateway**: I tried a backend and it gave me garbage
+- **503 Service Unavailable**: I have no backend to try at all
+
+### Trap #1: Killing the Health Checker on Error
+
+My first version of the active health checker called `this._stop()` inside the `http.get` error handler. One backend down → the entire health checker stops. No more probes, no recovery detection. Every unhealthy backend stays unhealthy forever.
+
+The health checker must keep running *especially* when backends are failing. That's its entire purpose — polling until something comes back.
+
+### Trap #2: The Timer Reference
+
+`setInterval()` returns a `NodeJS.Timeout` reference. You need it to call `clearInterval()` later. My first version stored it in a local variable inside the `start()` method — invisible to `stop()`.
+
+The fix: store it as a class property (`private _timeout: NodeJS.Timeout | null`). The `stop()` method checks for null, clears the interval, done.
+
+This is the inverse of the Step 4 trap: there, the timer had to be local (one per request). Here, it has to be a class property (one per health checker instance). Same primitive, opposite scoping — context decides.
+
+### Trap #3: Unhandled Errors on `http.get`
+
+`http.get()` to a dead backend emits an `error` event. No listener → Node throws → process crashes. The health checker, whose job is to *detect* dead backends, kills the entire load balancer when it finds one.
+
+The fix: chain `.on('error', ...)` on the `http.get()` call. Mark the backend unhealthy, log it, move on.
+
+### YAGNI: Keeping `stop()` Private
+
+The `stop()` method exists for graceful shutdown — the load balancer needs to stop the health checker before exiting. But graceful shutdown isn't implemented yet. Exposing `stop()` as public now would be designing for a requirement that doesn't exist.
+
+Keep it private. When graceful shutdown lands, change the visibility then. One decision at a time.
+
+### Architecture Decision Log
+
+| Decision | Why |
+|---|---|
+| Passive + active over active-only | Passive reacts in real-time; active handles recovery. Different failure timescales need different mechanisms |
+| Active check = only recovery path | Prevents flapping — a backend must prove it's healthy, not just stop failing |
+| 503 over 502 for empty backend list | Semantically correct: no backend available vs. bad backend response |
+| Health check interval = 5s | Frequent enough to detect recovery quickly, infrequent enough to not flood failing backends |
+| `stop()` stays private | YAGNI — expose when graceful shutdown requires it, not before |
+
+---
+
+*Next: Graceful shutdown — stop accepting new connections while letting in-flight requests finish.*
