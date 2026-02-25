@@ -103,7 +103,7 @@ This is **NOT** production-ready. This is a learning project focused on:
 ---
 
 **Part of a 4-week Infrastructure Fundamentals series:**
-1. **Week 1:** Load Balancer (you are here)
+1. **Week 1:** Load Balancer
 2. Week 2: Rate Limiter
 3. Week 3: Mini Redis
 4. Week 4: Job Queue
