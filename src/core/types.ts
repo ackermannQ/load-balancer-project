@@ -13,10 +13,4 @@ export interface LoadBalancerConfig {
   port: number;
   healthCheckInterval?: number; // ms
   requestTimeout?: number; // ms
-  maxRetries?: number;
-}
-
-export interface ProxyOptions {
-  timeout: number;
-  maxRetries: number;
 }

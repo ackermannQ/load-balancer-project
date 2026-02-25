@@ -5,7 +5,7 @@ import { log } from './logger';
 export class HealthChecker {
   private _timeout: NodeJS.Timeout | null = null;
   private _backends: Backend[];
-  private _interval: number = 5000;
+  private _interval: number;
 
   constructor(_backends: Backend[], _interval: number = 5000) {
     this._backends = _backends;
@@ -17,6 +17,7 @@ export class HealthChecker {
       this._backends.forEach((backend) => {
         http
           .get(`http://${backend.host}:${backend.port}/health`, (res) => {
+            res.resume(); // drain response to free the socket
             if (res.statusCode === 200) {
               backend.healthy = true;
             }

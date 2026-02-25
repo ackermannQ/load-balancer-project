@@ -23,13 +23,14 @@ export class LoadBalancer {
 
     this._server = http.createServer((req, res) => {
       this._activeConnections++;
+      const startTime = Date.now();
       const idx = this._currentBackendIndex;
       const backendsToTry = [...this._backends.slice(idx), ...this._backends.slice(0, idx)].filter(
         (b) => b.healthy
       );
       this._currentBackendIndex = (this._currentBackendIndex + 1) % this._backends.length;
 
-      this._tryNextBackend(backendsToTry, req, res);
+      this._tryNextBackend(backendsToTry, req, res, startTime);
 
       res.on('finish', () => {
         this._activeConnections--;
@@ -64,11 +65,13 @@ export class LoadBalancer {
   private _tryNextBackend(
     backendsToTry: Backend[],
     req: http.IncomingMessage,
-    res: http.ServerResponse
+    res: http.ServerResponse,
+    startTime: number
   ): void {
     const backend = backendsToTry.shift();
 
     if (!backend) {
+      log('WARN', `${req.method} ${req.url} → 503 (no backends) ${Date.now() - startTime}ms`);
       res.writeHead(503, { 'Content-Type': 'text/plain' });
       res.end('No backends available');
       return;
@@ -84,6 +87,10 @@ export class LoadBalancer {
         headers: req.headers,
       },
       (backendRes) => {
+        log(
+          'INFO',
+          `${req.method} ${req.url} → ${backend.host}:${backend.port} ${backendRes.statusCode} ${Date.now() - startTime}ms`
+        );
         res.writeHead(backendRes.statusCode!, backendRes.headers);
         backendRes.pipe(res);
         clearTimeout(timeout);
@@ -98,11 +105,9 @@ export class LoadBalancer {
       log('ERROR', `Proxy error to ${backend.host}:${backend.port}: ${err.message}`);
       backend.healthy = false;
       clearTimeout(timeout);
-      this._tryNextBackend(backendsToTry, req, res);
+      this._tryNextBackend(backendsToTry, req, res, startTime);
     });
 
     req.pipe(proxyReq);
-
-    return;
   }
 }

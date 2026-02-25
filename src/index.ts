@@ -1,5 +1,6 @@
 import { LoadBalancer } from './core/LoadBalancer';
 import { LoadBalancerConfig } from './core/types';
+import { log } from './core/logger';
 
 const config: LoadBalancerConfig = {
   port: 8080,
@@ -10,18 +11,23 @@ const config: LoadBalancerConfig = {
   ],
   healthCheckInterval: 5000,
   requestTimeout: 2000,
-  maxRetries: 3,
 };
 
 const lb = new LoadBalancer(config);
 lb.start();
 
-process.on('SIGTERM', async () => {
-  await lb.stop();
-  process.exit(0);
-});
+async function shutdown() {
+  log('INFO', 'Shutdown signal received, draining connections...');
 
-process.on('SIGINT', async () => {
+  const forceExit = setTimeout(() => {
+    log('WARN', 'Shutdown timed out after 10s, forcing exit');
+    process.exit(1);
+  }, 10_000);
+
   await lb.stop();
+  clearTimeout(forceExit);
   process.exit(0);
-});
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
