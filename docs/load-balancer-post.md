@@ -296,4 +296,81 @@ Keep it private. When graceful shutdown lands, change the visibility then. One d
 
 ---
 
-*Next: Graceful shutdown — stop accepting new connections while letting in-flight requests finish.*
+## Step 6: Graceful Shutdown
+
+### The Problem
+
+`process.exit()` kills everything instantly. In-flight requests get dropped mid-response. The client sees a connection reset. If this happens during a deploy — where you stop the old process and start a new one — users get errors during every release.
+
+The goal: stop accepting new work, finish what's in progress, then exit cleanly.
+
+### The Shutdown Sequence
+
+Four things need to happen, in order:
+
+```
+SIGTERM/SIGINT received
+  1. server.close()         → stop accepting new connections
+  2. healthChecker.stop()   → stop polling backends
+  3. wait for active connections to drain (res.on('finish'))
+  4. process.exit(0)        → clean exit
+```
+
+`server.close()` is the key primitive. It tells Node to stop accepting new TCP connections on the listening socket, but existing connections stay alive. The callback fires when the last connection closes.
+
+### Tracking Active Connections
+
+`server.close()` knows when all *TCP connections* are done, but HTTP keep-alive means a TCP connection can outlive the request. To track actual request lifecycle:
+
+```
+createServer callback → activeConnections++
+res.on('finish')      → activeConnections--
+```
+
+The `finish` event fires when the last byte of the response has been flushed to the OS. Not when the client receives it — when the server is done writing. That's the right boundary for "this request is complete."
+
+### Trap: Decrementing Too Early
+
+My first version decremented `activeConnections` right after calling `_tryNextBackend()`:
+
+```
+_tryNextBackend(backendsToTry, req, res)
+this._activeConnections--    // WRONG: runs immediately
+```
+
+`_tryNextBackend` is async — it starts an `http.request` and returns. The decrement runs before the backend even responds. The counter would go to 0 while requests are still in-flight.
+
+The fix: `res.on('finish', ...)`. The event-driven decrement fires at the right time regardless of how many retries or timeouts happen during the request lifecycle.
+
+### The Safety Net: Shutdown Timeout
+
+What if a request never finishes? A stuck backend, a client that never reads the response, a keep-alive connection that stays open. `server.close()` would wait forever.
+
+```
+setTimeout(() => {
+    process.exit(1)
+}, 10000)
+```
+
+10 seconds after shutdown starts, force exit with code 1 (error). This is the safety net — it should never trigger in normal operation, but it guarantees the process eventually dies. Exit code 1 signals to the process manager that this wasn't a clean shutdown.
+
+### DRY: Extracting `_shutdown()`
+
+Both `SIGTERM` and `SIGINT` need the exact same shutdown logic. Instead of duplicating the handler, extract it into a `_shutdown()` method called from both.
+
+`SIGTERM` is what process managers (systemd, Docker, Kubernetes) send. `SIGINT` is what you get from Ctrl+C in the terminal. Same behavior for both — the distinction is who sends it, not what should happen.
+
+### The Logger
+
+Replaced all raw `console.log` / `console.error` calls with a `log(level, message)` helper. Format: `[ISO timestamp] [LEVEL] message`. Not a library — just a function. The formatting is consistent, the call sites are descriptive, and you can grep logs by level.
+
+### Architecture Decision Log
+
+| Decision | Why |
+|---|---|
+| `server.close()` over `process.exit()` | Let in-flight requests finish instead of dropping them |
+| `res.on('finish')` over synchronous counter | Tracks actual response completion, not function call completion |
+| Shutdown timeout = 10s | Long enough for legitimate slow requests, short enough to not block deploys |
+| `process.exit(1)` on forced shutdown | Signals to process manager that this was not a clean exit |
+| `_shutdown()` method over inline handlers | DRY — same logic for SIGTERM and SIGINT |
+| Simple `log()` function over library | Format consistency without dependency — `[timestamp] [level] message` |

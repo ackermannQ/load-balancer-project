@@ -1,5 +1,6 @@
 import { Backend } from './types';
 import http from 'http';
+import { log } from './logger';
 
 export class HealthChecker {
   private _timeout: NodeJS.Timeout | null = null;
@@ -19,13 +20,13 @@ export class HealthChecker {
           })
           .on('error', (err) => {
             backend.healthy = false;
-            console.error('Error checking health:', err);
+            log('ERROR', `Health check failed for ${backend.host}:${backend.port}: ${err.message}`);
           });
       });
     }, _interval);
   }
 
-  private _stop() {
+  public stop() {
     if (!this._timeout) {
       return;
     }
