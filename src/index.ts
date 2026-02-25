@@ -13,4 +13,15 @@ const config: LoadBalancerConfig = {
   maxRetries: 3,
 };
 
-new LoadBalancer(config);
+const lb = new LoadBalancer(config);
+lb.start();
+
+process.on('SIGTERM', async () => {
+  await lb.stop();
+  process.exit(0);
+});
+
+process.on('SIGINT', async () => {
+  await lb.stop();
+  process.exit(0);
+});

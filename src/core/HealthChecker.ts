@@ -4,14 +4,17 @@ import { log } from './logger';
 
 export class HealthChecker {
   private _timeout: NodeJS.Timeout | null = null;
+  private _backends: Backend[];
+  private _interval: number = 5000;
 
   constructor(_backends: Backend[], _interval: number = 5000) {
-    this.start(_backends, _interval);
+    this._backends = _backends;
+    this._interval = _interval;
   }
 
-  private start(_backends: Backend[], _interval: number) {
+  public start() {
     this._timeout = setInterval(() => {
-      _backends.forEach((backend) => {
+      this._backends.forEach((backend) => {
         http
           .get(`http://${backend.host}:${backend.port}/health`, (res) => {
             if (res.statusCode === 200) {
@@ -23,7 +26,7 @@ export class HealthChecker {
             log('ERROR', `Health check failed for ${backend.host}:${backend.port}: ${err.message}`);
           });
       });
-    }, _interval);
+    }, this._interval);
   }
 
   public stop() {
