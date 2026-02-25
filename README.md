@@ -102,8 +102,11 @@ This is **NOT** production-ready. This is a learning project focused on:
 
 ---
 
-**Part of a 4-week Infrastructure Fundamentals series:**
-1. **Week 1:** Load Balancer (you are here)
-2. Week 2: Rate Limiter
-3. Week 3: Mini Redis
-4. Week 4: Job Queue
+**Distributed Systems Fundamentals series:**
+1. **Load Balancer** — failure handling, retry, health checks 
+2. Rate Limiter — backpressure, Redis atomicity, protection
+3. Mini Redis — data structures, protocol parsing, persistence
+4. Job Queue + DLQ — reliable delivery, retry semantics
+5. Leader Election — distributed locks, fencing, split-brain
+6. Saga Workflow — distributed transactions, compensation
+7. Mini Raft — consensus, log replication
