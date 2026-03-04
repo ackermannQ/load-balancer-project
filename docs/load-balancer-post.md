@@ -78,14 +78,6 @@ Node is single-threaded. The event loop processes one callback at a time. So `cu
 
 But it's still mutable shared state. In Go or Java, the same code would need a mutex. This works by accident in Node and breaks silently when you port it.
 
-### Architecture Decision Log
-
-| Decision | Why |
-|---|---|
-| Round-robin over random | Predictable, debuggable, guaranteed uniform |
-| Index with modulo over if/else reset | Cleaner, one-liner, no edge case at boundary |
-| Throw on empty backends | Fail fast — no silent degradation with no backends configured |
-
 ---
 
 ## Step 3: Retry on Failure
@@ -153,56 +145,18 @@ ECONNREFUSED is the easy case. Backend is dead, error is instant, retry kicks in
 
 Without a timeout, the load balancer hangs forever. The client waits. The proxy waits. Nobody times out. This is worse than a crash — it's silent.
 
-| Failure type | Symptom | Detection speed |
-|---|---|---|
-| Backend down | ECONNREFUSED | Instant (ms) |
-| Backend slow/stuck | Connection open, no response | Never (without timeout) |
+The fix is simple: `setTimeout` → `proxyReq.destroy()` after 2 seconds. `destroy()` triggers the `error` event, so the existing retry handler picks it up. One retry path, not two.
 
-Step 3 handles the first case. The timeout handles the second.
+I fell into a trap here though. My first attempt called `_tryNextBackend()` both in the `setTimeout` *and* in the `error` handler. But `destroy()` triggers `error`. So the retry ran **twice** — skipping a backend entirely. Same class of bug as Step 3: I also stored the timer as `this._timeout` (class property), which meant concurrent requests overwrote each other's timers. Both fixes are the same — keep it local, keep it per-request.
 
-```
-timeout = setTimeout(() => {
-    proxyReq.destroy()    // kills the connection
-}, 2000)                  // 2 seconds max
-
-// On success: cancel the timer
-backendRes callback → clearTimeout(timeout)
-
-// On error (including destroy): cancel and retry
-proxyReq.on('error') → clearTimeout(timeout) + retry
-```
-
-Here's what's nice about this: `proxyReq.destroy()` triggers the `error` event. So the timeout doesn't need its own retry logic — it just kills the connection, and the existing error handler does the rest. One retry path, not two.
-
-### I fell into the double-retry trap
-
-My first attempt called `_tryNextBackend()` both in the `setTimeout` and in the `error` handler. But `destroy()` triggers `error`. So the retry ran **twice** — skipping a backend entirely. The fix: only call `destroy()` in the timeout. Let the error handler be the single entry point for retries.
-
-### And the shared state trap. Again.
-
-Same mistake as the `Set<Backend>` from Step 3. I stored the timer as a class property (`this._timeout`). But with concurrent requests, one request's timer would overwrite another's. Fix: `let timeout` as a local variable. Each request gets its own timer.
-
-### What this looks like in practice
-
-Setup: 3001 = slow backend (5s delay), 3002 + 3003 = normal, timeout = 2s
+In practice, with a 5s-slow backend and a 2s timeout:
 
 ```
-Request 1 → hits 3002 (normal)    → 0.1s  ✓
-Request 2 → hits 3003 (normal)    → 0.1s  ✓
-Request 3 → hits 3001 (slow)      → 2.0s timeout → retry → 3002 → 0.1s
-            Total: ~2.1s  ✓ (would have been 5s+ without timeout)
+Request 3 → hits 3001 (slow) → 2.0s timeout → retry → 3002 → 0.1s
+            Total: ~2.1s  (would have been 5s+ without timeout)
 ```
 
-The client never waits more than timeout + one normal response. The slow backend gets cut off, the next one picks up.
-
-### Architecture Decision Log
-
-| Decision | Why |
-|---|---|
-| Timeout = 2000ms | Short enough to fail fast, long enough for legitimate slow responses |
-| `destroy()` triggers error handler | Single retry path — no duplicate logic |
-| Timer as local variable, not class property | Avoid shared state between concurrent requests |
-| `clearTimeout` in both success and error paths | No orphaned timers leaking memory |
+The client never waits more than timeout + one normal response.
 
 ---
 
@@ -223,7 +177,7 @@ The passive check is the fast path. A backend times out or returns ECONNREFUSED 
 
 The active check is the recovery path. A `HealthChecker` class sends `GET /health` to every backend every 5 seconds. Backend responds 200 → marked `healthy` again, back in rotation.
 
-Here's the important rule: **the active health check is the only way back.** A backend marked unhealthy by the passive check stays unhealthy until the active checker confirms it's alive. No automatic forgiveness. You have to prove you're back.
+The active health check is the only way back. A backend marked unhealthy by the passive check stays unhealthy until the active checker confirms it's alive. No automatic forgiveness. You have to prove you're back.
 
 ### Filtering unhealthy backends
 
@@ -332,21 +286,7 @@ Request arrives               → startTime = Date.now()
 
 Two log levels: `INFO` for successful proxied requests, `WARN` for 503s (no backends). Errors during proxy (timeouts, connection failures) get `ERROR` but don't produce a request log — they trigger a retry, and the final outcome (success or 503) is what gets logged.
 
-### Signal handling
-
-Both `SIGTERM` (process managers, Docker, Kubernetes) and `SIGINT` (Ctrl+C) trigger the same `shutdown()` function. Different sender, same behavior. The function lives in `index.ts`, not in the class — process lifecycle is the entry point's responsibility, not the server's.
-
-### Architecture Decision Log
-
-| Decision | Why |
-|---|---|
-| `server.close()` over `process.exit()` | Let in-flight requests finish instead of dropping them |
-| `res.on('finish')` over synchronous counter | Tracks actual response completion, not function call completion |
-| Shutdown timeout = 10s | Long enough for legitimate slow requests, short enough to not block deploys |
-| `process.exit(1)` on forced shutdown | Signals to process manager that this was not a clean exit |
-| `shutdown()` in `index.ts` over inline handlers | DRY — same logic for SIGTERM and SIGINT. Entry point manages the process, not the class |
-| `startTime` as parameter, not class property | Same pattern as `backendsToTry` — per-request state that survives retries without shared mutable state |
-| Simple `log()` function over library | Format consistency without dependency — `[timestamp] [level] message` |
+Both `SIGTERM` (process managers, Docker, Kubernetes) and `SIGINT` (Ctrl+C) trigger the same `shutdown()` function. The function lives in `index.ts`, not in the class — process lifecycle is the entry point's responsibility, not the server's. This matters more than it sounds. It's what made the whole thing testable later.
 
 ---
 
@@ -416,17 +356,6 @@ It tests the interaction between passive and active health checks across time:
 
 Health check interval is 200ms in this test (vs 5s in prod). Fast enough that the whole thing runs in about a second. Slow enough to not be flaky.
 
-### Architecture Decision Log
-
-| Decision | Why |
-|---|---|
-| Constructor configures, `start()`/`stop()` activate | Testable lifecycle — no side effects at instantiation |
-| `stop()` without `process.exit()` | Let the caller decide process lifecycle. Tests don't want to exit. |
-| Signal handlers in `index.ts`, not in the class | Separation of concerns — the class manages the server, the entry point manages the process |
-| Port ranges per test suite (9100+, 9200+, ...) | No conflicts between parallel or sequential test suites |
-| `node:test` over Jest/Mocha | Zero dependencies, built into Node, sufficient for integration tests |
-| Health check interval = 200ms in tests | Fast enough for CI, slow enough to not be flaky |
-
 ---
 
 ## Step 8: Load Testing — The Numbers
@@ -459,12 +388,4 @@ Integration tests prove correctness. Load tests prove you didn't break performan
 
 **Zero errors across all scenarios.** No timeouts, no non-2xx, no connection resets. The retry logic, health checks, and graceful shutdown all work under load. That's the real validation — not that the happy path works, but that the failure handling holds up when you're actually pushing traffic through.
 
-### What this doesn't test
-
-- Network latency (everything is localhost)
-- Large request/response bodies (we're sending tiny JSON)
-- CPU-bound backends (our backends do zero work)
-- Memory under sustained load (would need a longer test + `process.memoryUsage()`)
-- Multiple LB instances (single process, single event loop)
-
-These are all things NGINX/Envoy handle and we don't. But for understanding the fundamentals — proxy overhead, failover behavior, slow backend impact — the numbers tell the story.
+Obviously this doesn't cover real network latency (everything is localhost), large payloads (tiny JSON), or CPU-bound backends (ours do zero work). NGINX and Envoy handle all of that and more. But for understanding the fundamentals — proxy overhead, failover behavior, how a slow backend poisons round-robin — the numbers tell the story. 
