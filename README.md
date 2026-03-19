@@ -28,22 +28,26 @@ load-balancer-project/
 ## 🚀 Quick Start
 
 ### Install dependencies
+
 ```bash
 npm install
 ```
 
 ### Run in development mode
+
 ```bash
 npm run dev
 ```
 
 ### Build for production
+
 ```bash
 npm build
 npm start
 ```
 
 ### Lint & format
+
 ```bash
 npm run lint
 npm run format
@@ -64,11 +68,13 @@ npm run format
 ## 🔬 Testing Locally
 
 Start mock backends:
+
 ```bash
 npm run backend:start
 ```
 
 Then test the load balancer with:
+
 ```bash
 curl http://localhost:8080
 ```
@@ -103,7 +109,8 @@ This is **NOT** production-ready. This is a learning project focused on:
 ---
 
 **Distributed Systems Fundamentals series:**
-1. **Load Balancer** — failure handling, retry, health checks 
+
+1. **Load Balancer** — failure handling, retry, health checks
 2. Rate Limiter — backpressure, Redis atomicity, protection
 3. Mini Redis — data structures, protocol parsing, persistence
 4. Job Queue + DLQ — reliable delivery, retry semantics
